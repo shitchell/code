@@ -9,7 +9,10 @@ daemon, managed by a systemd user service.
 Environment variables:
     NTFY_URL        Base URL of the ntfy server (default: https://ntfy.shitchell.com)
     NTFY_TOPIC      Topic to publish to (default: desktop)
-    NTFY_TOKEN      Optional auth token (Bearer)
+    NTFY_TOKEN      Bearer auth token. REQUIRED since 2026-11-12 (server is
+                    deny-all for anonymous). If unset, read from the
+                    `NTFY_TOKEN=` / `export NTFY_TOKEN=` line in ~/.env, so the
+                    systemd unit needs no copy of the secret.
     NTFY_PRIORITY   Default priority 1-5 (default: 3)
     NTFY_IGNORE     Comma-separated app names to ignore (case-insensitive)
 
@@ -30,7 +33,25 @@ from gi.repository import GLib
 
 NTFY_URL = os.environ.get("NTFY_URL", "https://ntfy.shitchell.com")
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "desktop")
-NTFY_TOKEN = os.environ.get("NTFY_TOKEN", "")
+
+
+def _token_from_dotenv(path: str = os.path.expanduser("~/.env")) -> str:
+    """Return NTFY_TOKEN from a shell-style env file (last assignment wins)."""
+    token = ""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line.startswith("export "):
+                    line = line[len("export ") :].lstrip()
+                if line.startswith("NTFY_TOKEN="):
+                    token = line.split("=", 1)[1].strip().strip("'\"")
+    except OSError:
+        pass
+    return token
+
+
+NTFY_TOKEN = os.environ.get("NTFY_TOKEN", "") or _token_from_dotenv()
 NTFY_PRIORITY = os.environ.get("NTFY_PRIORITY", "3")
 NTFY_IGNORE = {
     s.strip().lower() for s in os.environ.get("NTFY_IGNORE", "").split(",") if s.strip()
@@ -103,6 +124,9 @@ def main() -> None:
     log(f"ntfy-dbus-forward starting (pid {os.getpid()})")
     log(f"  server:  {NTFY_URL}")
     log(f"  topic:   {NTFY_TOPIC}")
+    log(
+        f"  auth:    {'bearer token' if NTFY_TOKEN else 'NONE (server will reply 403)'}"
+    )
     log(f"  ignore:  {NTFY_IGNORE or '(none)'}")
 
     DBusGMainLoop(set_as_default=True)
