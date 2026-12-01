@@ -78,17 +78,34 @@ cmd_auth_login() {
     echo "Jira Authentication"
     echo "==================="
 
-    # Get URL
-    read -p "Jira URL (e.g., https://company.atlassian.net): " JIRA_URL
+    # Prefill from any existing config so Enter keeps the current value
+    load_config
+
+    # Get URL (existing value is editable; Enter accepts it)
+    local url_default="${JIRA_URL:-}"
+    if [[ -n "${url_default}" ]]; then
+        echo "Current Jira URL: ${url_default}  (Enter to keep)"
+    fi
+    read -e -r -i "${url_default}" -p "Jira URL (e.g., https://company.atlassian.net): " JIRA_URL
     JIRA_URL="${JIRA_URL%/}"  # Remove trailing slash
 
-    # Get email
-    read -p "Email: " JIRA_EMAIL
+    # Get email (existing value is editable; Enter accepts it)
+    local email_default="${JIRA_EMAIL:-}"
+    if [[ -n "${email_default}" ]]; then
+        echo "Current email: ${email_default}  (Enter to keep)"
+    fi
+    read -e -r -i "${email_default}" -p "Email: " JIRA_EMAIL
 
-    # Get API token
+    # Get API token (secret: never printed; Enter keeps the existing token)
+    local token_default="${JIRA_TOKEN:-}"
     echo "API Token (create at: https://id.atlassian.com/manage-profile/security/api-tokens)"
-    read -s -p "Token: " JIRA_TOKEN
+    if [[ -n "${token_default}" ]]; then
+        echo "Current token: ${token_default:0:4}...${token_default: -4}  (Enter to keep)"
+    fi
+    local token_input
+    read -s -p "Token: " token_input
     echo
+    [[ -n "${token_input}" ]] && JIRA_TOKEN="${token_input}"
 
     # Validate by making a test request
     echo -n "Validating credentials... "
