@@ -1,0 +1,354 @@
+#!/usr/bin/python3
+"""lesslive - `less` that reloads the file when it changes, keeping your place.
+
+usage: lesslive [less-options...] FILE
+
+Runs your normal `less` (so LESSOPEN / ~/.lessfilter / glow all still apply)
+inside a pty. The file is polled for changes (works on /mnt/c, where inotify
+does not). On a change, lesslive asks less where it is (`=`), quits it, and
+relaunches it at the same top line, hiding the swap so the screen does not
+flash.
+
+A reload is held back while you are typing a search/command prompt or while
+something like the `v` editor is running; it happens as soon as you are done.
+If you were in follow mode (`F`), the relaunch resumes following.
+
+`v` opens $VISUAL / $EDITOR, falling back to the first of micro, nano, vim, vi.
+
+Anything other than exactly one regular file (stdin, several files, --help)
+is passed straight through to plain `less`.
+"""
+
+import errno
+import fcntl
+import os
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+POLL_SECS = 0.5
+IDLE_SECS = 0.4      # don't reload within this long of a keypress
+PROBE_TIMEOUT = 2.0
+LESS_CMD = os.environ.get("LESSLIVE_LESS", "less")
+EDITOR_FALLBACKS = ("micro", "nano", "vim", "vi")
+
+# Keys that open a less prompt or start a multi-key command; a reload must
+# wait until the prompt is finished (Enter / ^C / ^G / Esc / backspace-out).
+PROMPT_KEYS = set(b"/?:&!|-_+s#m'\"^=")
+ANSI_RE = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][0-9A-Za-z]|\x1b[=>]|\r")
+
+
+def file_sig(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def get_winsize(fd):
+    try:
+        return fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8)
+    except OSError:
+        return struct.pack("HHHH", 24, 80, 0, 0)
+
+
+def children_map():
+    kids = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+        # comm may contain spaces/parens; ppid is the 2nd field after the last ')'
+        rest = data[data.rfind(b")") + 2:].split()
+        kids.setdefault(int(rest[1]), []).append(int(name))
+    return kids
+
+
+def descendants(pid, kids):
+    out, todo = [], [pid]
+    while todo:
+        p = todo.pop()
+        for c in kids.get(p, ()):
+            out.append(c)
+            todo.append(c)
+    return out
+
+
+def comm(pid):
+    try:
+        with open(f"/proc/{pid}/comm") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def external_running(root_pid, slave_name):
+    """True if less has handed the terminal to something (v editor, !shell).
+
+    Found as: a descendant of the innermost `less` whose stdout is our pty.
+    LESSOPEN filters write to a pipe, so they don't count.
+    """
+    kids = children_map()
+    lesses = [p for p in [root_pid] + descendants(root_pid, kids) if comm(p) == "less"]
+    if not lesses:
+        return False
+    inner = lesses[-1]
+    for p in descendants(inner, kids):
+        try:
+            if os.readlink(f"/proc/{p}/fd/1") == slave_name:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+class Session:
+    def __init__(self, opts, path):
+        self.opts = opts
+        self.path = path
+        self.stdin = sys.stdin.fileno()
+        self.stdout = sys.stdout.fileno()
+        self.in_prompt = False
+        self.prompt_len = 0
+        self.following = False
+        self.last_key = 0.0
+        self.proc = None
+        self.master = None
+
+    # -- child management -------------------------------------------------
+    def spawn(self, start_cmd=None):
+        master, slave = os.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, get_winsize(self.stdout))
+        self.slave_name = os.ttyname(slave)
+        args = [LESS_CMD] + self.opts
+        if start_cmd:
+            args.append("+" + start_cmd)
+        args.append(self.path)
+
+        def setup():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        self.proc = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave,
+                                     preexec_fn=setup, close_fds=True)
+        os.close(slave)
+        self.master = master
+        self.in_prompt = False
+        self.prompt_len = 0
+
+    def write_child(self, data):
+        try:
+            os.write(self.master, data)
+        except OSError:
+            pass
+
+    def read_child(self, timeout):
+        r, _, _ = select.select([self.master], [], [], timeout)
+        if not r:
+            return b""
+        try:
+            return os.read(self.master, 65536)
+        except OSError as e:
+            if e.errno == errno.EIO:     # child side closed
+                return None
+            raise
+
+    def kill_child(self):
+        """Quit the current less without letting its teardown reach the screen."""
+        self.write_child(b"q")
+        deadline = time.time() + 1.0
+        while time.time() < deadline and self.proc.poll() is None:
+            if self.read_child(0.05) is None:
+                break
+        if self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                self.proc.wait(1.0)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+                self.proc.wait()
+        os.close(self.master)
+
+    # -- key tracking -----------------------------------------------------
+    def track_keys(self, data):
+        self.last_key = time.time()
+        i = 0
+        while i < len(data):
+            b = data[i]
+            if b == 0x1b:                      # escape sequence (arrows etc.)
+                if i + 1 >= len(data):         # lone Esc cancels a prompt
+                    self.in_prompt = False
+                i += 1
+                if i < len(data) and data[i] in b"[O":
+                    i += 1
+                    while i < len(data) and not (0x40 <= data[i] <= 0x7e):
+                        i += 1
+                i += 1
+                continue
+            if self.in_prompt:
+                if b in (0x0d, 0x0a, 0x03, 0x07):
+                    self.in_prompt = False
+                elif b in (0x08, 0x7f):
+                    if self.prompt_len == 0:
+                        self.in_prompt = False
+                    else:
+                        self.prompt_len -= 1
+                else:
+                    self.prompt_len += 1
+            else:
+                if b == 0x03:
+                    self.following = False
+                elif b == ord("F"):
+                    self.following = True
+                elif b in PROMPT_KEYS or chr(b).isdigit():
+                    self.in_prompt = True
+                    self.prompt_len = 0
+                    # a count prefix (e.g. 100g) ends with its command key
+                    if chr(b).isdigit():
+                        self.in_prompt = "count"
+            if self.in_prompt == "count" and not chr(b).isdigit():
+                self.in_prompt = False
+            i += 1
+
+    def can_reload(self):
+        return (not self.in_prompt
+                and time.time() - self.last_key > IDLE_SECS
+                and not external_running(self.proc.pid, self.slave_name))
+
+    # -- reload -----------------------------------------------------------
+    def probe_top_line(self):
+        """Send `=` and parse "lines N-M" out of less's status message."""
+        self.write_child(b"=")
+        buf = b""
+        deadline = time.time() + PROBE_TIMEOUT
+        while time.time() < deadline:
+            chunk = self.read_child(0.1)
+            if chunk is None:
+                return None, buf
+            buf += chunk
+            # less's `=` message: "FILE lines 100-118/300 byte 2300/9000 ..."
+            # (strict, so file text like "line 1" on screen can't match)
+            m = re.search(rb"lines (\d+)-\d+(?:/\d+)? +byte \d", ANSI_RE.sub(b"", buf))
+            if m:
+                return int(m.group(1)), buf
+        return None, buf
+
+    def reload(self):
+        if self.following:
+            self.write_child(b"\x03")         # stop following so q is read
+            time.sleep(0.05)
+            self.kill_child()
+            self.spawn("F")
+            return True
+        line, buf = self.probe_top_line()
+        if line is None:
+            # couldn't tell where we are; show what we swallowed, try later
+            os.write(self.stdout, buf)
+            return False
+        self.kill_child()
+        self.spawn(f"{line}g")
+        return True
+
+    # -- main loop --------------------------------------------------------
+    def run(self):
+        old_attrs = termios.tcgetattr(self.stdin)
+        signal.signal(signal.SIGWINCH, lambda *_: self.master is not None and
+                      fcntl.ioctl(self.master, termios.TIOCSWINSZ, get_winsize(self.stdout)))
+        tty.setraw(self.stdin)
+        try:
+            self.spawn(getattr(self, "spawn_first", None))
+            sig = file_sig(self.path)
+            pending = False
+            next_poll = time.time() + POLL_SECS
+            while True:
+                timeout = max(0.0, next_poll - time.time())
+                try:
+                    r, _, _ = select.select([self.stdin, self.master], [], [], timeout)
+                except InterruptedError:
+                    continue
+                if self.master in r:
+                    try:
+                        data = os.read(self.master, 65536)
+                    except OSError:
+                        data = b""
+                    if not data:
+                        break
+                    os.write(self.stdout, data)
+                if self.stdin in r:
+                    data = os.read(self.stdin, 4096)
+                    if not data:
+                        break
+                    # keys typed into a `v` editor / `!` shell are not less
+                    # commands; tracking them could leave in_prompt stuck on
+                    if external_running(self.proc.pid, self.slave_name):
+                        self.in_prompt = False
+                        self.last_key = time.time()
+                    else:
+                        self.track_keys(data)
+                    self.write_child(data)
+                if time.time() >= next_poll:
+                    next_poll = time.time() + POLL_SECS
+                    new = file_sig(self.path)
+                    if new is not None and new != sig:
+                        sig = new
+                        pending = True
+                    elif pending and self.proc.poll() is None and self.can_reload():
+                        # file has been stable for a poll and the user is idle
+                        if self.reload():
+                            pending = False
+                            sig = file_sig(self.path) or sig
+            self.proc.wait()
+            return self.proc.returncode
+        finally:
+            termios.tcsetattr(self.stdin, termios.TCSAFLUSH, old_attrs)
+
+
+def main():
+    args = sys.argv[1:]
+    # Non-interactive parents (tmux panes, scripts) skip ~/.bashrc, which is
+    # where LESSOPEN/LESS are exported; without them less ignores ~/.lessfilter.
+    if shutil.which("lesspipe"):
+        os.environ.setdefault("LESSOPEN", "| lesspipe %s")
+        os.environ.setdefault("LESSCLOSE", "lesspipe %s %s")
+    os.environ.setdefault("LESS", "-R")
+    if not os.environ.get("VISUAL") and not os.environ.get("EDITOR"):
+        for ed in EDITOR_FALLBACKS:
+            if shutil.which(ed):
+                os.environ["VISUAL"] = ed
+                break
+
+    files = [a for a in args if not a.startswith(("-", "+"))]
+    usable = (len(files) == 1 and args[-1] == files[0] and os.path.isfile(files[0])
+              and sys.stdin.isatty() and sys.stdout.isatty())
+    if not usable or "--help" in args or "-h" in args:
+        if "--help" in args or "-h" in args:
+            print(__doc__.strip())
+            return 0
+        os.execvp(LESS_CMD, [LESS_CMD] + args)
+
+    # drop any +cmd the user gave; it's honoured on the first launch only
+    opts = args[:-1]
+    sess = Session([o for o in opts if not o.startswith("+")], files[0])
+    first = [o[1:] for o in opts if o.startswith("+")]
+    if first:
+        sess.spawn_first = first[0]
+    return sess.run() or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
