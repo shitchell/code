@@ -34,7 +34,7 @@ import time
 import tty
 
 POLL_SECS = 0.5
-IDLE_SECS = 0.4      # don't reload within this long of a keypress
+IDLE_SECS = 0.4  # don't reload within this long of a keypress
 PROBE_TIMEOUT = 2.0
 LESS_CMD = os.environ.get("LESSLIVE_LESS", "less")
 EDITOR_FALLBACKS = ("micro", "nano", "vim", "vi")
@@ -71,7 +71,7 @@ def children_map():
         except OSError:
             continue
         # comm may contain spaces/parens; ppid is the 2nd field after the last ')'
-        rest = data[data.rfind(b")") + 2:].split()
+        rest = data[data.rfind(b")") + 2 :].split()
         kids.setdefault(int(rest[1]), []).append(int(name))
     return kids
 
@@ -141,8 +141,14 @@ class Session:
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-        self.proc = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave,
-                                     preexec_fn=setup, close_fds=True)
+        self.proc = subprocess.Popen(
+            args,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            preexec_fn=setup,
+            close_fds=True,
+        )
         os.close(slave)
         self.master = master
         self.in_prompt = False
@@ -161,7 +167,7 @@ class Session:
         try:
             return os.read(self.master, 65536)
         except OSError as e:
-            if e.errno == errno.EIO:     # child side closed
+            if e.errno == errno.EIO:  # child side closed
                 return None
             raise
 
@@ -190,20 +196,20 @@ class Session:
         i = 0
         while i < len(data):
             b = data[i]
-            if b == 0x1b:                      # escape sequence (arrows etc.)
-                if i + 1 >= len(data):         # lone Esc cancels a prompt
+            if b == 0x1B:  # escape sequence (arrows etc.)
+                if i + 1 >= len(data):  # lone Esc cancels a prompt
                     self.in_prompt = False
                 i += 1
                 if i < len(data) and data[i] in b"[O":
                     i += 1
-                    while i < len(data) and not (0x40 <= data[i] <= 0x7e):
+                    while i < len(data) and not (0x40 <= data[i] <= 0x7E):
                         i += 1
                 i += 1
                 continue
             if self.in_prompt:
-                if b in (0x0d, 0x0a, 0x03, 0x07):
+                if b in (0x0D, 0x0A, 0x03, 0x07):
                     self.in_prompt = False
-                elif b in (0x08, 0x7f):
+                elif b in (0x08, 0x7F):
                     if self.prompt_len == 0:
                         self.in_prompt = False
                     else:
@@ -226,9 +232,11 @@ class Session:
             i += 1
 
     def can_reload(self):
-        return (not self.in_prompt
-                and time.time() - self.last_key > IDLE_SECS
-                and not external_running(self.proc.pid, self.slave_name))
+        return (
+            not self.in_prompt
+            and time.time() - self.last_key > IDLE_SECS
+            and not external_running(self.proc.pid, self.slave_name)
+        )
 
     # -- reload -----------------------------------------------------------
     def probe_top_line(self):
@@ -250,7 +258,7 @@ class Session:
 
     def reload(self):
         if self.following:
-            self.write_child(b"\x03")         # stop following so q is read
+            self.write_child(b"\x03")  # stop following so q is read
             time.sleep(0.05)
             self.kill_child()
             self.spawn("F")
@@ -267,8 +275,11 @@ class Session:
     # -- main loop --------------------------------------------------------
     def run(self):
         old_attrs = termios.tcgetattr(self.stdin)
-        signal.signal(signal.SIGWINCH, lambda *_: self.master is not None and
-                      fcntl.ioctl(self.master, termios.TIOCSWINSZ, get_winsize(self.stdout)))
+        signal.signal(
+            signal.SIGWINCH,
+            lambda *_: self.master is not None
+            and fcntl.ioctl(self.master, termios.TIOCSWINSZ, get_winsize(self.stdout)),
+        )
         tty.setraw(self.stdin)
         try:
             self.spawn(getattr(self, "spawn_first", None))
@@ -333,8 +344,13 @@ def main():
                 break
 
     files = [a for a in args if not a.startswith(("-", "+"))]
-    usable = (len(files) == 1 and args[-1] == files[0] and os.path.isfile(files[0])
-              and sys.stdin.isatty() and sys.stdout.isatty())
+    usable = (
+        len(files) == 1
+        and args[-1] == files[0]
+        and os.path.isfile(files[0])
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+    )
     if not usable or "--help" in args or "-h" in args:
         if "--help" in args or "-h" in args:
             print(__doc__.strip())
